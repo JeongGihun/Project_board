@@ -1,0 +1,112 @@
+from datetime import datetime
+
+from flask import Blueprint, render_template, request, url_for, g, flash
+from werkzeug.utils import redirect
+
+from .. import db
+from ..models import Question, Answer, User
+
+from ..forms import QuestionForm, AnswerForm
+from pybo.views.auth_views import login_required
+
+bp = Blueprint('question', __name__, url_prefix='/question')
+# 해당 파일의 bp명은 'question'
+# 또한 '/question'으로 시작하는 URL은 해당 bp에서 처리
+
+@bp.route('/list/')
+def _list():
+    page = request.args.get('page', type=int, default=1)
+    kw = request.args.get('kw', type=str, default='')
+    # 페이지와 현재 검색 중인 키워드를 저아
+    # 예를 들면 '/question/list/?page=2&kw=flask'의 경우 'flask'으로 검색한 결과의 2페이지
+    # 참고로 'request.args.get()'는 url에서 데이터를 받는 것 / 'url_for()'은 내부에서 url에 만들어 주는 역할
+    question_list = Question.query.order_by(Question.create_date.desc())
+    # 질문 테이블에서 질문을 최신 순으로 정리
+
+    if kw:
+        search = '%%{}%%'.format(kw)
+        # 검색어가 있을 경우 사용. 와일드 카드를 %%로 쓰는 이유는 문자열 포멧팅 함수로 인식될 수 있어서 이렇게 사용
+        sub_query = db.session.query(Answer.question_id, Answer.content, User.username) \
+        .join(User, Answer.user_id == User.id).subquery()
+        # 서브 쿼리를 만든다. 서브쿼리란 쿼리 내부에 쿼리를 만들어 검색 등에 도움을 줄 수 있는 방법
+        # 여기서는 Answer 테이블에 User테이블을 조인한다. 조건은 Answer.user_id == User.id
+        # 나오는 row는 Answer.question_id, Answer.content, User.username
+
+        question_list = question_list \
+        .join(User) \
+        .outerjoin(sub_query, sub_query.c.question_id == Question.id) \
+        .filter(Question.subject.ilike(search) | # 질문제목
+                Question.content.ilike(search) | # 질문내용
+                User.username.ilike(search) | # 질문작성자
+                sub_query.c.content.ilike(search) | # 답변내용
+                sub_query.c.username.ilike(search)  # 답변 작성자
+                ) \
+        .distinct()
+        # 조인을 2번 한다. 한 번은 User와, 한 번은 만든 서브쿼리와 OuterJoin
+        # c의 경우 완벽하게 설정된 모델 클래스는 적지 않으나, 서브쿼리의 경우 붙여준다. column이라는 뜻
+        # distinct는 중복될 경우 하나만 보여준다는 의미
+
+    question_list = question_list.paginate(page=page, per_page=10)
+    # 페이지를 번호 메긴다는 의미. 한 페이지에 10페이지씩
+    return render_template('question/question_list.html', question_list =question_list, page = page, kw = kw)
+    # render_template는 Flask에서 HTML 템플릿에 랜더링
+    # 해당 주소 결과 값으로 나온다는 것이며, question_list의 데이터를 쓴다는 것이며,
+
+@bp.route('/detail/<int:question_id>/')
+# 위의 'question_id'는 밑의 매개 변수와 같은 것임
+def detail(question_id):
+    form = AnswerForm()
+    question = Question.query.get_or_404(question_id)
+    return render_template('question/question_detail.html', question=question, form=form)
+    # 랜더링 하는 html 파일과 return 값이 일치해야한다
+
+@bp.route('/create/', methods=('GET', 'POST'))
+@login_required
+def create():
+    form = QuestionForm()
+    if request.method =='POST' and form.validate_on_submit():
+        question = Question(subject=form.subject.data, content=form.content.data, create_date= datetime.now(), user=g.user)
+        db.session.add(question)
+        db.session.commit()
+        return redirect(url_for('main.index'))
+    return render_template('question/question_form.html',form=form)
+
+@bp.route('/modify/<int:question_id>', methods=('GET', 'POST'))
+@login_required
+def modify(question_id):
+    question = Question.query.get_or_404(question_id)
+    if g.user != question.user:
+        flash('수정권한이 없습니다.')
+        return redirect(url_for('question.detail', question_id=question_id))
+    if request.method == 'POST':  #POST 요청
+        form = QuestionForm()
+        if form.validate_on_submit():
+            form.populate_obj(question)
+            question.modify_date = datetime.now()  # 수정일시 저장
+            db.session.commit()
+            return redirect(url_for('question.detail', question_id=question_id))
+    else: # GET요청
+        form = QuestionForm(obj=question)
+    return render_template('question/question_form.html', form=form)
+
+@bp.route('/delete/<int:question_id>')
+@login_required
+def delete(question_id):
+    question = Question.query.get_or_404(question_id)
+    if g.user != question.user:
+        flash('삭제 권한이 없습니다.')
+        return redirect(url_for('question.detail', question_id=question_id))
+    db.session.delete(question)
+    db.session.commit()
+    return redirect(url_for('question._list'))
+
+@bp.route('/vote/<int:question_id>')
+@login_required
+def vote(question_id):
+    _question = Question.query.get_or_404(question_id)
+    if g.user == _question.user:
+        flash('본인이 작성한 글은 추천할 수 없습니다.')
+    else:
+        _question.voter.append(g.user)
+        db.session.commit()
+    return redirect(url_for('question.detail', question_id=question_id))
